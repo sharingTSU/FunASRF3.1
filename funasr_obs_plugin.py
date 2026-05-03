@@ -13,7 +13,7 @@ FunASR OBS 插件 - 实时语音识别（仅日志输出）
 - OBS Studio (配置 Python 路径)
 
 依赖安装：
-pip install pyaudio numpy funasr modelscope torch
+pip install pyaudio numpy funasr modelscope torch librosa
 """
 
 import obspython as obs
@@ -31,14 +31,13 @@ g_audio_thread = None
 g_asr_thread = None
 g_audio_queue = None
 g_model = None
-g_vad_model = None
 g_chunk_duration_ms = 100
 g_sample_rate = 16000
 g_channels = 1
 g_sample_width = 2
 g_enabled = False
 g_model_name = "paraformer-zh"
-g_vad_model_name = "fsmn-vad"
+g_recognition_interval = 3
 
 
 def script_description():
@@ -46,7 +45,7 @@ def script_description():
     <center><h2>FunASR 实时语音识别插件</h2></center>
     <p>从默认麦克风捕获音频，使用 FunASR 进行实时语音识别，将结果输出到 OBS 日志。</p>
     <p><b>依赖安装：</b></p>
-    <code>pip install pyaudio numpy funasr modelscope torch</code>
+    <code>pip install pyaudio numpy funasr modelscope torch librosa</code>
     <p><b>首次使用：</b>模型会自动从 ModelScope 下载</p>
     """
 
@@ -54,9 +53,8 @@ def script_description():
 def script_defaults(settings):
     obs.obs_data_set_default_bool(settings, "enabled", False)
     obs.obs_data_set_default_string(settings, "model_name", "paraformer-zh")
-    obs.obs_data_set_default_string(settings, "vad_model_name", "fsmn-vad")
     obs.obs_data_set_default_int(settings, "chunk_duration_ms", 100)
-    obs.obs_data_set_default_int(settings, "silence_threshold_ms", 500)
+    obs.obs_data_set_default_int(settings, "recognition_interval", 3)
 
 
 def script_properties():
@@ -71,29 +69,20 @@ def script_properties():
     obs.obs_property_list_add_string(model_list, "中文通用 (paraformer-zh)", "paraformer-zh")
     obs.obs_property_list_add_string(model_list, "SenseVoice 多语言", "sensevoice-small")
     
-    vad_list = obs.obs_properties_add_list(
-        props, "vad_model_name", "VAD 模型",
-        obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING
-    )
-    obs.obs_property_list_add_string(vad_list, "FSMN-VAD", "fsmn-vad")
-    obs.obs_property_list_add_string(vad_list, "无 VAD (连续识别)", "none")
-    
-    obs.obs_properties_add_int(props, "chunk_duration_ms", "音频块时长 (毫秒)", 50, 500, 10)
-    obs.obs_properties_add_int(props, "silence_threshold_ms", "静音检测阈值 (毫秒)", 200, 2000, 100)
+    obs.obs_properties_add_int(props, "recognition_interval", "识别间隔 (秒)", 1, 10, 1)
     
     return props
 
 
 def script_update(settings):
-    global g_settings, g_enabled, g_model_name, g_vad_model_name, g_chunk_duration_ms
+    global g_settings, g_enabled, g_model_name, g_recognition_interval
     
     g_settings = settings
     g_enabled = obs.obs_data_get_bool(settings, "enabled")
     g_model_name = obs.obs_data_get_string(settings, "model_name")
-    g_vad_model_name = obs.obs_data_get_string(settings, "vad_model_name")
-    g_chunk_duration_ms = obs.obs_data_get_int(settings, "chunk_duration_ms")
+    g_recognition_interval = obs.obs_data_get_int(settings, "recognition_interval")
     
-    log_info(f"设置已更新: enabled={g_enabled}, model={g_model_name}, vad={g_vad_model_name}")
+    log_info(f"设置已更新: enabled={g_enabled}, model={g_model_name}, interval={g_recognition_interval}s")
     
     if g_enabled and not g_is_running:
         start_recognition()
@@ -129,7 +118,7 @@ def log_error(message):
 
 
 def load_models():
-    global g_model, g_vad_model
+    global g_model
     
     try:
         from funasr import AutoModel
@@ -141,23 +130,17 @@ def load_models():
         else:
             model_dir = "paraformer-zh"
         
-        vad_mode = g_vad_model_name if g_vad_model_name != "none" else None
-        
         g_model = AutoModel(
             model=model_dir,
             model_revision="v2.0.4",
-            vad_model=vad_mode,
+            vad_model="fsmn-vad",
             vad_model_revision="v2.0.4",
             ncpu=4,
             device="cpu"
         )
         
         log_info(f"ASR 模型加载成功: {g_model_name}")
-        
-        if vad_mode:
-            log_info(f"VAD 已启用: {g_vad_model_name}")
-        else:
-            log_info("VAD 已禁用，将使用连续识别模式")
+        log_info("VAD 已启用 (fsmn-vad)")
         
         return True
         
@@ -226,22 +209,17 @@ class AudioCaptureThread(threading.Thread):
 
 
 class ASRProcessorThread(threading.Thread):
-    def __init__(self, audio_queue, sample_rate, silence_threshold_ms=500, use_vad=True):
+    def __init__(self, audio_queue, sample_rate, sample_width, interval_seconds=3):
         super().__init__()
         self.audio_queue = audio_queue
         self.sample_rate = sample_rate
-        self.silence_threshold_ms = silence_threshold_ms
-        self.use_vad = use_vad
+        self.sample_width = sample_width
+        self.interval_seconds = interval_seconds
         self.running = True
         self.daemon = True
         
         self.audio_buffer = bytearray()
-        self.speech_started = False
-        self.silence_frames = 0
-        
-        self.chunk_ms = g_chunk_duration_ms
-        self.chunk_samples = int(self.sample_rate * self.chunk_ms / 1000)
-        self.silence_threshold_frames = int(silence_threshold_ms / self.chunk_ms)
+        self.last_recognition_time = time.time()
         
     def run(self):
         global g_model
@@ -250,10 +228,19 @@ class ASRProcessorThread(threading.Thread):
         
         while self.running:
             try:
-                data = self.audio_queue.get(timeout=0.1)
-                self.process_audio_chunk(data)
-            except queue.Empty:
-                continue
+                try:
+                    data = self.audio_queue.get(timeout=0.1)
+                    self.audio_buffer.extend(data)
+                except queue.Empty:
+                    pass
+                
+                current_time = time.time()
+                elapsed = current_time - self.last_recognition_time
+                
+                if elapsed >= self.interval_seconds and len(self.audio_buffer) > 0:
+                    self.do_recognition()
+                    self.last_recognition_time = current_time
+                    
             except Exception as e:
                 log_error(f"ASR 处理错误: {e}")
                 import traceback
@@ -263,15 +250,6 @@ class ASRProcessorThread(threading.Thread):
             self.do_recognition()
         
         log_info("ASR 处理线程已停止")
-    
-    def process_audio_chunk(self, data):
-        self.audio_buffer.extend(data)
-        
-        max_buffer_seconds = 5
-        max_buffer_bytes = int(max_buffer_seconds * self.sample_rate * self.sample_width)
-        
-        if len(self.audio_buffer) >= max_buffer_bytes:
-            self.do_recognition()
     
     def do_recognition(self):
         global g_model
@@ -283,6 +261,7 @@ class ASRProcessorThread(threading.Thread):
             audio_bytes = bytes(self.audio_buffer)
             
             audio_duration = len(audio_bytes) / self.sample_rate / self.sample_width
+            
             if audio_duration < 0.3:
                 self.audio_buffer = bytearray()
                 return
@@ -296,10 +275,9 @@ class ASRProcessorThread(threading.Thread):
             
             if results and len(results) > 0:
                 text = results[0].get("text", "")
-                if text:
+                if text and text.strip():
                     timestamp = datetime.now().strftime("%H:%M:%S")
                     log_info(f"识别结果: {text}")
-                    print(f"[ASR] [{timestamp}] {text}")
                 else:
                     log_info("识别结果为空 (可能是静音或噪音)")
             else:
@@ -340,25 +318,22 @@ def start_recognition():
         sample_width=g_sample_width
     )
     
-    silence_threshold = obs.obs_data_get_int(g_settings, "silence_threshold_ms") if g_settings else 500
-    use_vad = (g_vad_model_name != "none")
-    
     g_asr_thread = ASRProcessorThread(
         g_audio_queue,
         sample_rate=g_sample_rate,
-        silence_threshold_ms=silence_threshold,
-        use_vad=use_vad
+        sample_width=g_sample_width,
+        interval_seconds=g_recognition_interval
     )
     
     g_audio_thread.start()
     g_asr_thread.start()
     
     g_is_running = True
-    log_info("实时识别已启动")
+    log_info(f"实时识别已启动 (识别间隔: {g_recognition_interval}秒)")
 
 
 def stop_recognition():
-    global g_is_running, g_audio_thread, g_asr_thread, g_audio_queue, g_model, g_vad_model
+    global g_is_running, g_audio_thread, g_asr_thread, g_audio_queue, g_model
     
     if not g_is_running:
         return
@@ -377,7 +352,6 @@ def stop_recognition():
     g_audio_thread = None
     g_asr_thread = None
     g_model = None
-    g_vad_model = None
     g_is_running = False
     
     log_info("实时识别已停止")
