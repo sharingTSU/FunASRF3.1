@@ -13,7 +13,7 @@ FunASR OBS 插件 - 实时语音识别（仅日志输出）
 - OBS Studio (配置 Python 路径)
 
 依赖安装：
-pip install pyaudio numpy funasr modelscope onnxruntime librosa
+pip install pyaudio numpy funasr modelscope torch
 """
 
 import obspython as obs
@@ -24,11 +24,6 @@ import queue
 import time
 import numpy as np
 from datetime import datetime
-
-script_path = os.path.dirname(os.path.abspath(__file__))
-funasr_runtime_path = os.path.join(script_path, "FunASRF3.1", "runtime", "python", "onnxruntime")
-if funasr_runtime_path not in sys.path:
-    sys.path.insert(0, funasr_runtime_path)
 
 g_settings = None
 g_is_running = False
@@ -51,7 +46,7 @@ def script_description():
     <center><h2>FunASR 实时语音识别插件</h2></center>
     <p>从默认麦克风捕获音频，使用 FunASR 进行实时语音识别，将结果输出到 OBS 日志。</p>
     <p><b>依赖安装：</b></p>
-    <code>pip install pyaudio numpy funasr modelscope onnxruntime librosa</code>
+    <code>pip install pyaudio numpy funasr modelscope torch</code>
     <p><b>首次使用：</b>模型会自动从 ModelScope 下载</p>
     """
 
@@ -74,8 +69,6 @@ def script_properties():
         obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING
     )
     obs.obs_property_list_add_string(model_list, "中文通用 (paraformer-zh)", "paraformer-zh")
-    obs.obs_property_list_add_string(model_list, "中文大模型 (paraformer-zh-large)", "paraformer-zh-large")
-    obs.obs_property_list_add_string(model_list, "中英文 (paraformer-zh-en)", "paraformer-zh-en")
     obs.obs_property_list_add_string(model_list, "SenseVoice 多语言", "sensevoice-small")
     
     vad_list = obs.obs_properties_add_list(
@@ -139,42 +132,38 @@ def load_models():
     global g_model, g_vad_model
     
     try:
+        from funasr import AutoModel
+        
         log_info(f"正在加载 ASR 模型: {g_model_name}")
         
         if g_model_name == "sensevoice-small":
-            from funasr_onnx import SenseVoiceSmall
             model_dir = "iic/SenseVoiceSmall"
-            g_model = SenseVoiceSmall(model_dir=model_dir, quantize=True)
         else:
-            from funasr_onnx import Paraformer
-            if g_model_name == "paraformer-zh":
-                model_dir = "damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-onnx"
-            elif g_model_name == "paraformer-zh-large":
-                model_dir = "damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-onnx"
-            elif g_model_name == "paraformer-zh-en":
-                model_dir = "damo/speech_paraformer-large_asr_nat-zh-en-16k-common-vocab8404-onnx"
-            else:
-                model_dir = "damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-onnx"
-            
-            g_model = Paraformer(model_dir=model_dir, quantize=True)
+            model_dir = "paraformer-zh"
+        
+        vad_mode = g_vad_model_name if g_vad_model_name != "none" else None
+        
+        g_model = AutoModel(
+            model=model_dir,
+            model_revision="v2.0.4",
+            vad_model=vad_mode,
+            vad_model_revision="v2.0.4",
+            ncpu=4,
+            device="cpu"
+        )
         
         log_info(f"ASR 模型加载成功: {g_model_name}")
         
-        if g_vad_model_name != "none":
-            log_info(f"正在加载 VAD 模型: {g_vad_model_name}")
-            from funasr_onnx import Fsmn_vad_online
-            vad_model_dir = "damo/speech_fsmn_vad_zh-cn-16k-common-onnx"
-            g_vad_model = Fsmn_vad_online(model_dir=vad_model_dir, quantize=True)
-            log_info(f"VAD 模型加载成功: {g_vad_model_name}")
+        if vad_mode:
+            log_info(f"VAD 已启用: {g_vad_model_name}")
         else:
-            g_vad_model = None
             log_info("VAD 已禁用，将使用连续识别模式")
         
         return True
         
     except ImportError as e:
         log_error(f"导入错误: {e}")
-        log_error("请确保已安装依赖: pip install pyaudio numpy funasr modelscope onnxruntime librosa")
+        log_error("请确保已安装依赖: pip install pyaudio numpy funasr modelscope torch")
         return False
     except Exception as e:
         log_error(f"模型加载失败: {e}")
@@ -246,17 +235,16 @@ class ASRProcessorThread(threading.Thread):
         self.running = True
         self.daemon = True
         
-        self.audio_buffer = []
+        self.audio_buffer = bytearray()
         self.speech_started = False
         self.silence_frames = 0
-        self.vad_param_dict = {}
         
         self.chunk_ms = g_chunk_duration_ms
         self.chunk_samples = int(self.sample_rate * self.chunk_ms / 1000)
         self.silence_threshold_frames = int(silence_threshold_ms / self.chunk_ms)
         
     def run(self):
-        global g_model, g_vad_model
+        global g_model
         
         log_info("ASR 处理线程已启动")
         
@@ -271,54 +259,18 @@ class ASRProcessorThread(threading.Thread):
                 import traceback
                 log_error(traceback.format_exc())
         
-        if self.speech_started and len(self.audio_buffer) > 0:
+        if len(self.audio_buffer) > 0:
             self.do_recognition()
         
         log_info("ASR 处理线程已停止")
     
     def process_audio_chunk(self, data):
-        global g_model, g_vad_model
+        self.audio_buffer.extend(data)
         
-        audio_array = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        max_buffer_seconds = 5
+        max_buffer_bytes = int(max_buffer_seconds * self.sample_rate * self.sample_width)
         
-        if self.use_vad and g_vad_model is not None:
-            self.process_with_vad(audio_array)
-        else:
-            self.process_without_vad(audio_array)
-    
-    def process_with_vad(self, audio_array):
-        global g_vad_model
-        
-        try:
-            segments = g_vad_model(audio_array, param_dict=self.vad_param_dict)
-            
-            if len(self.audio_buffer) == 0 and len(segments) == 0:
-                if self.speech_started:
-                    self.silence_frames += 1
-                    if self.silence_frames >= self.silence_threshold_frames:
-                        self.do_recognition()
-                return
-            
-            for seg in segments:
-                if len(seg) > 0:
-                    if not self.speech_started:
-                        self.speech_started = True
-                        log_info("检测到语音开始")
-                    self.silence_frames = 0
-            
-            self.audio_buffer.append(audio_array)
-            
-        except Exception as e:
-            log_warning(f"VAD 处理警告: {e}")
-            self.audio_buffer.append(audio_array)
-    
-    def process_without_vad(self, audio_array):
-        self.audio_buffer.append(audio_array)
-        
-        max_buffer_seconds = 10
-        max_buffer_len = int(max_buffer_seconds * self.sample_rate / self.chunk_samples)
-        
-        if len(self.audio_buffer) >= max_buffer_len:
+        if len(self.audio_buffer) >= max_buffer_bytes:
             self.do_recognition()
     
     def do_recognition(self):
@@ -328,21 +280,22 @@ class ASRProcessorThread(threading.Thread):
             return
         
         try:
-            full_audio = np.concatenate(self.audio_buffer)
+            audio_bytes = bytes(self.audio_buffer)
             
-            audio_duration = len(full_audio) / self.sample_rate
+            audio_duration = len(audio_bytes) / self.sample_rate / self.sample_width
             if audio_duration < 0.3:
-                self.audio_buffer = []
-                self.speech_started = False
-                self.silence_frames = 0
+                self.audio_buffer = bytearray()
                 return
             
             log_info(f"正在识别音频 (时长: {audio_duration:.2f}秒)")
             
-            results = g_model(full_audio)
+            results = g_model.generate(
+                input=audio_bytes,
+                batch_size_s=300,
+            )
             
             if results and len(results) > 0:
-                text = results[0].get("preds", "")
+                text = results[0].get("text", "")
                 if text:
                     timestamp = datetime.now().strftime("%H:%M:%S")
                     log_info(f"识别结果: {text}")
@@ -357,9 +310,7 @@ class ASRProcessorThread(threading.Thread):
             import traceback
             log_error(traceback.format_exc())
         finally:
-            self.audio_buffer = []
-            self.speech_started = False
-            self.silence_frames = 0
+            self.audio_buffer = bytearray()
     
     def stop(self):
         self.running = False
